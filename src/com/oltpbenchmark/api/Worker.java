@@ -539,9 +539,11 @@ public class Worker implements Runnable {
                     conn.setAutoCommit(false);
                 }
             } catch (Throwable e) {
-                String sqlState = e instanceof SQLException ? ((SQLException) e).getSQLState() : null;
-                LOG.warn(String.format("Failed to configure connection [SQLState='%s']: %s",
-                                       sqlState, e.getMessage()));
+                if (LOG.isDebugEnabled()) {
+                    String sqlState = e instanceof SQLException ? ((SQLException) e).getSQLState() : null;
+                    LOG.debug(String.format("Failed to configure connection [SQLState='%s']: %s",
+                                            sqlState, e.getMessage()));
+                }
             }
 
             endConnection = System.nanoTime();
@@ -569,34 +571,35 @@ public class Worker implements Runnable {
                     break;
                 // Database System Specific Exception Handling
                 } catch (SQLException ex) {
-                    LOG.debug(String.format("%s thrown when executing '%s' on '%s' " +
-                                           "[Message='%s', ErrorCode='%d', SQLState='%s']",
-                                           ex.getClass().getSimpleName(), next, this.toString(),
-                                           ex.getMessage(), ex.getErrorCode(), ex.getSQLState()), ex);
-                    rollbackOrEvict(conn, next);
+                    boolean rolledBack = rollbackOrEvict(conn, next);
 
                     if (ex.getSQLState() != null) {
+                        status = TransactionStatus.RETRY;
                         if (ex.getErrorCode() == 0 && ex.getSQLState() != null && ex.getSQLState().equals("40001")) {
                             // Postgres serialization
-                            status = TransactionStatus.RETRY;
+                            logSqlExceptionDebug(ex, next);
                         } else if (
                                 ex.getErrorCode() == 0 &&
                                 ex.getSQLState() != null &&
                                 Arrays.asList("53200", "XX000").contains(ex.getSQLState())) {
                             // 53200 - Postgres OOM error
                             // XX000 - Postgres no pinned buffers available
-                            status = TransactionStatus.RETRY;
+                            logSqlExceptionDebug(ex, next);
                         } else {
                             // UNKNOWN: In this case .. Retry as well!
+                            FailureLogReporter.record(FailureLogReporter.Category.UNEXPECTED_SQL, ex.getSQLState(),
+                                    () -> "The DBMS rejected the transaction without an error code:" +  ex.getMessage() + ". Retrying...");
+                            logSqlExceptionDebug(ex, next);
                             if(attempt == totalAttemptsPerTransaction) {
                                 LOG.error("The DBMS rejected the transaction without an error code and max retry attempts reached : " +  ex.getStackTrace());
-                            } else {
-                                LOG.warn("The DBMS rejected the transaction without an error code:" +  ex.getMessage() + ". Retrying...");
                             }
                             // FIXME Disable this for now
                             // throw ex;
-                            status = TransactionStatus.RETRY;
                         }
+                    }
+                    if (!rolledBack) {
+                        // The connection was evicted, so further attempts on it cannot succeed.
+                        break;
                     }
                 // Assertion Error
                 } catch (Error ex) {
@@ -639,8 +642,9 @@ public class Worker implements Runnable {
             try {
                 conn.close();
             } catch (SQLException closeEx) {
-                LOG.warn(String.format("%s failed to close connection after '%s': %s",
+                LOG.debug(String.format("%s failed to close connection after '%s': %s",
                                        this, next, closeEx.getMessage()));
+                dataSource.evictConnection(conn);
             }
         } catch (SQLException ex) {
             String msg = String.format("Unexpected fatal, error in '%s' when executing '%s'",
@@ -650,17 +654,32 @@ public class Worker implements Runnable {
         return listExecutionStates;
     }
 
+    private void logSqlExceptionDebug(SQLException ex, TransactionType next) {
+        LOG.debug(String.format("%s thrown when executing '%s' on '%s' " +
+                               "[Message='%s', ErrorCode='%d', SQLState='%s']",
+                               ex.getClass().getSimpleName(), next, this.toString(),
+                               ex.getMessage(), ex.getErrorCode(), ex.getSQLState()));
+    }
+
     /**
-     * Rolls back the open transaction on conn. A failed rollback is ignored and the connection is kept in the
-     * pool, as in 2.4: evicting it drops the warmed connection and the pool has to rebuild it while nodes are down.
+     * Rolls back the open transaction on conn. If the rollback fails the connection's state is unknown (it may be
+     * dead, or alive with the transaction still open), so it is evicted from the pool rather than reused.
+     *
+     * @return true if the rollback succeeded or there was nothing to roll back, false if the connection was evicted
      */
-    private void rollbackOrEvict(Connection conn, TransactionType next) {
+    private boolean rollbackOrEvict(Connection conn, TransactionType next) {
         try {
             if (!conn.getAutoCommit()) {
                 conn.rollback();
             }
+            return true;
         } catch (Exception ex) {
-            LOG.debug(String.format("%s failed to roll back '%s': %s", this, next, ex.getMessage()));
+            LOG.debug(String.format("%s failed to roll back '%s', evicting connection [SQLState='%s']: %s",
+                                   this, next,
+                                   ex instanceof SQLException ? ((SQLException) ex).getSQLState() : null,
+                                   ex.getMessage()));
+            dataSource.evictConnection(conn);
+            return false;
         }
     }
 
@@ -672,7 +691,6 @@ public class Worker implements Runnable {
      * @return a connection, or null if the benchmark reached DONE/EXIT before one became available
      */
     private Connection getConnectionWithRetry(TransactionType next) throws SQLException {
-        int failedAttempts = 0;
         while (true) {
             try {
                 return dataSource.getConnection();
@@ -680,16 +698,16 @@ public class Worker implements Runnable {
                 if (!isRetryableAcquireFailure(ex)) {
                     throw ex;
                 }
-                failedAttempts++;
+                FailureLogReporter.record(FailureLogReporter.Category.CONNECTION_ACQUIRE, ex.getSQLState(),
+                        () -> String.format("Failed to acquire a pooled connection from %s for '%s' [SQLState='%s']: %s",
+                                            dataSource.getPoolName(), next, ex.getSQLState(),
+                                            ex.getCause() != null ? ex.getCause().getMessage() : ex.getMessage()));
                 State state = wrkldState.getGlobalState();
                 if (state == State.DONE || state == State.EXIT) {
-                    LOG.error(String.format("%s gave up getting a connection for '%s' from %s after %d attempt(s): benchmark is %s",
-                                            this, next, dataSource.getPoolName(), failedAttempts, state));
+                    LOG.debug(String.format("%s gave up getting a connection for '%s' from %s: benchmark is %s",
+                                            this, next, dataSource.getPoolName(), state));
                     return null;
                 }
-                String cause = ex.getCause() != null ? ex.getCause().getMessage() : ex.getMessage();
-                LOG.warn(String.format("%s could not get a connection for '%s' from %s (attempt %d, SQLState='%s'): %s",
-                                       this, next, dataSource.getPoolName(), failedAttempts, ex.getSQLState(), cause));
             }
         }
     }

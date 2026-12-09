@@ -129,13 +129,12 @@ if type != StockLevel: conn.setAutoCommit(false)                 # errors swallo
 for attempt in 1..(1 + maxRetriesPerTransaction), while state != DONE:
     status = UNKNOWN
     try:   proc.run(conn, ...); if !autocommit: conn.commit()    -> SUCCESS
-    catch UserAbortException: rollbackOrEvict                    -> USER_ABORTED (success), stop
-    catch SQLException: rollbackOrEvict (evict if rollback fails)
+    catch UserAbortException: rollbackQuietly                    -> USER_ABORTED (success), stop
+    catch SQLException: rollbackQuietly (a failed rollback is ignored, as in 2.4)
                         -> RETRY if SQLState != null, else stays UNKNOWN
-                        -> break if the connection was evicted (no retry on a dead session)
     catch Error | Exception:                                     -> RETRY, *no rollback* (K20)
     if type != NewOrder: stop                                    # only NewOrder retries
-conn.close()   # evict on close failure
+conn.close()   # failures logged at DEBUG; never evicted (Hikari drops broken connections itself)
 ```
 
 The district range is passed to `proc.run` like this: 1..10 for NewOrder, Payment and

@@ -573,7 +573,7 @@ public class Worker implements Runnable {
                                            "[Message='%s', ErrorCode='%d', SQLState='%s']",
                                            ex.getClass().getSimpleName(), next, this.toString(),
                                            ex.getMessage(), ex.getErrorCode(), ex.getSQLState()), ex);
-                    boolean rolledBack = rollbackOrEvict(conn, next);
+                    rollbackOrEvict(conn, next);
 
                     if (ex.getSQLState() != null) {
                         if (ex.getErrorCode() == 0 && ex.getSQLState() != null && ex.getSQLState().equals("40001")) {
@@ -597,10 +597,6 @@ public class Worker implements Runnable {
                             // throw ex;
                             status = TransactionStatus.RETRY;
                         }
-                    }
-                    if (!rolledBack) {
-                        // The connection was evicted, so further attempts on it cannot succeed.
-                        break;
                     }
                 // Assertion Error
                 } catch (Error ex) {
@@ -645,7 +641,6 @@ public class Worker implements Runnable {
             } catch (SQLException closeEx) {
                 LOG.warn(String.format("%s failed to close connection after '%s': %s",
                                        this, next, closeEx.getMessage()));
-                dataSource.evictConnection(conn);
             }
         } catch (SQLException ex) {
             String msg = String.format("Unexpected fatal, error in '%s' when executing '%s'",
@@ -656,24 +651,16 @@ public class Worker implements Runnable {
     }
 
     /**
-     * Rolls back the open transaction on conn. If the rollback fails the connection's state is unknown (it may be
-     * dead, or alive with the transaction still open), so it is evicted from the pool rather than reused.
-     *
-     * @return true if the rollback succeeded or there was nothing to roll back, false if the connection was evicted
+     * Rolls back the open transaction on conn. A failed rollback is ignored and the connection is kept in the
+     * pool, as in 2.4: evicting it drops the warmed connection and the pool has to rebuild it while nodes are down.
      */
-    private boolean rollbackOrEvict(Connection conn, TransactionType next) {
+    private void rollbackOrEvict(Connection conn, TransactionType next) {
         try {
             if (!conn.getAutoCommit()) {
                 conn.rollback();
             }
-            return true;
         } catch (Exception ex) {
-            LOG.warn(String.format("%s failed to roll back '%s', evicting connection [SQLState='%s']: %s",
-                                   this, next,
-                                   ex instanceof SQLException ? ((SQLException) ex).getSQLState() : null,
-                                   ex.getMessage()));
-            dataSource.evictConnection(conn);
-            return false;
+            LOG.debug(String.format("%s failed to roll back '%s': %s", this, next, ex.getMessage()));
         }
     }
 

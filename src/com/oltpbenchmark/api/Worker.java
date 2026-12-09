@@ -562,7 +562,7 @@ public class Worker implements Runnable {
                     // UserAbortException should represent an expected NewOrder failure and will be recorded as a
                     // success. No other procedure class should hit this branch.
                     assert(next.getProcedureClass() == NewOrder.class);
-                    rollbackOrEvict(conn, next);
+                    rollbackQuietly(conn, next);
                     status = TransactionStatus.USER_ABORTED;
                     // Spec abort: the invalid NewOrder is not committed. If rollback
                     // fails because the connection is already dead, the server aborted
@@ -571,7 +571,7 @@ public class Worker implements Runnable {
                     break;
                 // Database System Specific Exception Handling
                 } catch (SQLException ex) {
-                    boolean rolledBack = rollbackOrEvict(conn, next);
+                    rollbackQuietly(conn, next);
 
                     if (ex.getSQLState() != null) {
                         status = TransactionStatus.RETRY;
@@ -596,10 +596,6 @@ public class Worker implements Runnable {
                             // FIXME Disable this for now
                             // throw ex;
                         }
-                    }
-                    if (!rolledBack) {
-                        // The connection was evicted, so further attempts on it cannot succeed.
-                        break;
                     }
                 // Assertion Error
                 } catch (Error ex) {
@@ -644,7 +640,6 @@ public class Worker implements Runnable {
             } catch (SQLException closeEx) {
                 LOG.debug(String.format("%s failed to close connection after '%s': %s",
                                        this, next, closeEx.getMessage()));
-                dataSource.evictConnection(conn);
             }
         } catch (SQLException ex) {
             String msg = String.format("Unexpected fatal, error in '%s' when executing '%s'",
@@ -662,24 +657,23 @@ public class Worker implements Runnable {
     }
 
     /**
-     * Rolls back the open transaction on conn. If the rollback fails the connection's state is unknown (it may be
-     * dead, or alive with the transaction still open), so it is evicted from the pool rather than reused.
-     *
-     * @return true if the rollback succeeded or there was nothing to roll back, false if the connection was evicted
+     * Rolls back the open transaction on conn. A failed rollback is ignored and the connection stays in the pool,
+     * as in 2.4. Evicting it dropped a warm connection that the pool then had to rebuild while nodes were down,
+     * which raised NewOrder latency under node chaos. HikariCP (3.4.5) still evicts a connection that fails with
+     * SQLState 08xxx or 57P01-57P03, and rolls back an uncommitted transaction when a connection is returned.
      */
-    private boolean rollbackOrEvict(Connection conn, TransactionType next) {
+    private void rollbackQuietly(Connection conn, TransactionType next) {
         try {
             if (!conn.getAutoCommit()) {
                 conn.rollback();
             }
-            return true;
         } catch (Exception ex) {
-            LOG.debug(String.format("%s failed to roll back '%s', evicting connection [SQLState='%s']: %s",
-                                   this, next,
-                                   ex instanceof SQLException ? ((SQLException) ex).getSQLState() : null,
-                                   ex.getMessage()));
-            dataSource.evictConnection(conn);
-            return false;
+            if (LOG.isDebugEnabled()) {
+                LOG.debug(String.format("%s failed to roll back '%s' [SQLState='%s']: %s",
+                                        this, next,
+                                        ex instanceof SQLException ? ((SQLException) ex).getSQLState() : null,
+                                        ex.getMessage()));
+            }
         }
     }
 

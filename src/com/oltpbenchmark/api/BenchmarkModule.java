@@ -19,6 +19,9 @@ package com.oltpbenchmark.api;
 
 import java.sql.*;
 import java.util.*;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -30,6 +33,7 @@ import com.oltpbenchmark.schema.SchemaManagerFactory;
 import com.yugabyte.ysql.YBClusterAwareDataSource;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
+import com.zaxxer.hikari.HikariPoolMXBean;
 
 import org.apache.log4j.Logger;
 
@@ -48,6 +52,16 @@ public class BenchmarkModule {
      * in this directory.
      */
     public static final String DDLS_DIR = "ddls";
+
+    // EXPERIMENT (chaos rebalance): hard-coded so the chaos pipeline only needs the branch name.
+    // Idle connections beyond the floor are closed, so the pool shrinks toward the connections in use
+    // and regrows under load. Regrown connections are placed by the smart driver at open time.
+    private static final String EXP_MINIMUM_IDLE = "20";
+    private static final String EXP_IDLE_TIMEOUT_MS = "60000";
+    private static final String EXP_MAX_LIFETIME_MS = "0";
+    // Same as run 16681656 (driver default is 300s).
+    private static final String EXP_YB_SERVERS_REFRESH_INTERVAL_SECS = "60";
+    private static final long EXP_POOL_STATS_INTERVAL_SECS = 30;
 
     /**
      * The identifier for this benchmark
@@ -104,6 +118,7 @@ public class BenchmarkModule {
                 if (!additionalEndpoints.isEmpty()) {
                     props.setProperty("dataSource.additionalEndpoints", additionalEndpoints);
                 }
+                props.setProperty("dataSource.ybServersRefreshInterval", EXP_YB_SERVERS_REFRESH_INTERVAL_SECS);
             } else {
                 props.setProperty("dataSourceClassName", "org.postgresql.ds.PGSimpleDataSource");
             }
@@ -115,7 +130,9 @@ public class BenchmarkModule {
             props.setProperty("dataSource.databaseName", workConf.getDBName());
             props.setProperty("maximumPoolSize", Integer.toString(numConnections));
             props.setProperty("connectionTimeout", Integer.toString(workConf.getHikariConnectionTimeout()));
-            props.setProperty("maxLifetime", "0");
+            props.setProperty("maxLifetime", EXP_MAX_LIFETIME_MS);
+            props.setProperty("minimumIdle", EXP_MINIMUM_IDLE);
+            props.setProperty("idleTimeout", EXP_IDLE_TIMEOUT_MS);
             props.setProperty("dataSource.reWriteBatchedInserts", "true");
 
             if (workConf.getSslCert() != null && workConf.getSslCert().length() > 0) {
@@ -139,6 +156,38 @@ public class BenchmarkModule {
             LOG.info(String.format("Pool for %s created in %d ms", ip, System.currentTimeMillis() - poolStartMs));
 
         }
+        LOG.info(String.format("EXPERIMENT pool settings: maximumPoolSize=%d minimumIdle=%s idleTimeout=%sms " +
+                        "maxLifetime=%sms ybServersRefreshInterval=%ss",
+                numConnections, EXP_MINIMUM_IDLE, EXP_IDLE_TIMEOUT_MS, EXP_MAX_LIFETIME_MS,
+                EXP_YB_SERVERS_REFRESH_INTERVAL_SECS));
+        startPoolStatsLogger();
+    }
+
+    /**
+     * EXPERIMENT: one INFO line per pool every 30s, so pool shrink/regrow can be lined up with
+     * per-tserver metrics. Daemon thread, so it never holds the JVM open.
+     */
+    private void startPoolStatsLogger() {
+        ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "hikari-pool-stats");
+            t.setDaemon(true);
+            return t;
+        });
+        exec.scheduleAtFixedRate(() -> {
+            try {
+                for (HikariDataSource ds : listDataSource) {
+                    HikariPoolMXBean pool = ds.getHikariPoolMXBean();
+                    if (pool == null) {
+                        continue;
+                    }
+                    LOG.info(String.format("PoolStats %s total=%d active=%d idle=%d waiting=%d",
+                            ds.getPoolName(), pool.getTotalConnections(), pool.getActiveConnections(),
+                            pool.getIdleConnections(), pool.getThreadsAwaitingConnection()));
+                }
+            } catch (Throwable t) {
+                LOG.debug("Pool stats logging failed: " + t.getMessage());
+            }
+        }, EXP_POOL_STATS_INTERVAL_SECS, EXP_POOL_STATS_INTERVAL_SECS, TimeUnit.SECONDS);
     }
 
     public final Connection makeConnection() throws SQLException {

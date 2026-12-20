@@ -58,7 +58,7 @@ public class BenchmarkModule {
     // and regrows under load. Regrown connections are placed by the smart driver at open time.
     private static final String EXP_MINIMUM_IDLE = "20";
     private static final String EXP_IDLE_TIMEOUT_MS = "60000";
-    private static final String EXP_MAX_LIFETIME_MS = "0";
+    private static final String EXP_MAX_LIFETIME_MS = "1800000";
     // Same as run 16681656 (driver default is 300s).
     private static final String EXP_YB_SERVERS_REFRESH_INTERVAL_SECS = "60";
     private static final long EXP_POOL_STATS_INTERVAL_SECS = 30;
